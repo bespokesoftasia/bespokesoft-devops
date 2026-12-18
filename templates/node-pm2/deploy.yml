@@ -1,0 +1,32 @@
+# Copy to <app-repo>/.github/workflows/deploy.yml when Phase 2 is approved.
+# Manual only. Production requires a reviewer on the GitHub Environment "production".
+name: Deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Target environment
+        type: choice
+        options: [staging, production]
+        required: true
+      ref:
+        description: Commit SHA, branch or tag to deploy
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    uses: bespokesoftasia/bespokesoft-devops/.github/workflows/deploy-node-pm2.yml@v1
+    with:
+      environment: ${{ inputs.environment }}
+      ref: ${{ inputs.ref }}
+      node-version: "20.19"
+      package-manager: yarn
+      keep-releases: 5
+      # package-files: dist package.json ecosystem.config.json
+      # shared-files: .env
+    secrets: inherit
