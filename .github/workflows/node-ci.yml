@@ -1,0 +1,129 @@
+# Reusable CI for Node.js projects (build / lint / test).
+# Callers: uses: bespokesoftasia/bespokesoft-devops/.github/workflows/node-ci.yml@v1
+# This workflow never deploys, never touches servers, never runs DB migrations.
+name: node-ci
+
+on:
+  workflow_call:
+    inputs:
+      node-version:
+        description: Node.js version
+        type: string
+        default: "20.19"
+      package-manager:
+        description: "yarn | npm"
+        type: string
+        default: yarn
+      run-lint:
+        type: boolean
+        default: true
+      lint-blocking:
+        description: When false, lint findings are reported but do not fail the run
+        type: boolean
+        default: false
+      lint-command:
+        description: Lint command. Must NOT include --fix (CI never rewrites code).
+        type: string
+        default: npx eslint .
+      run-build:
+        type: boolean
+        default: true
+      build-command:
+        description: Empty = "<pm> run build"
+        type: string
+        default: ""
+      run-test:
+        type: boolean
+        default: false
+      test-command:
+        description: Empty = "<pm> test"
+        type: string
+        default: ""
+      artifact-path:
+        description: Build output to upload (empty = no upload)
+        type: string
+        default: dist
+      artifact-retention-days:
+        type: number
+        default: 7
+      working-directory:
+        type: string
+        default: "."
+      timeout-minutes:
+        type: number
+        default: 20
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    name: install / lint / build / test
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    env:
+      PM: ${{ inputs.package-manager }}
+      CI: "true"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Validate inputs
+        env:
+          LINT_CMD: ${{ inputs.lint-command }}
+        run: |
+          case "$PM" in yarn|npm) ;; *) echo "::error::package-manager must be yarn or npm (got '$PM')"; exit 1;; esac
+          case "$LINT_CMD" in *--fix*) echo "::error::lint-command must not contain --fix"; exit 1;; esac
+          if [ "$PM" = yarn ] && [ ! -f yarn.lock ]; then echo "::error::package-manager=yarn but yarn.lock is missing"; exit 1; fi
+          if [ "$PM" = npm ] && [ ! -f package-lock.json ]; then echo "::error::package-manager=npm but package-lock.json is missing"; exit 1; fi
+          if [ -f yarn.lock ] && [ -f package-lock.json ]; then
+            echo "::warning::Both yarn.lock and package-lock.json exist. CI uses '$PM' only. Keep one lockfile."
+          fi
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ inputs.node-version }}
+          cache: ${{ inputs.package-manager }}
+          cache-dependency-path: ${{ inputs.working-directory }}/${{ inputs.package-manager == 'yarn' && 'yarn.lock' || 'package-lock.json' }}
+
+      - name: Install (frozen lockfile)
+        run: |
+          if [ "$PM" = yarn ]; then yarn install --frozen-lockfile --non-interactive
+          else npm ci
+          fi
+
+      - name: Lint (report only unless lint-blocking)
+        if: ${{ inputs.run-lint }}
+        continue-on-error: ${{ !inputs.lint-blocking }}
+        env:
+          LINT_CMD: ${{ inputs.lint-command }}
+        run: bash -c "$LINT_CMD"
+
+      - name: Build
+        if: ${{ inputs.run-build }}
+        env:
+          BUILD_CMD: ${{ inputs.build-command }}
+        run: |
+          if [ -n "$BUILD_CMD" ]; then bash -c "$BUILD_CMD"; else "$PM" run build; fi
+
+      - name: Test
+        if: ${{ inputs.run-test }}
+        env:
+          TEST_CMD: ${{ inputs.test-command }}
+        run: |
+          if [ -n "$TEST_CMD" ]; then bash -c "$TEST_CMD"; else "$PM" test; fi
+
+      - name: Upload build artifact
+        if: ${{ inputs.run-build && inputs.artifact-path != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build-${{ github.sha }}
+          path: ${{ inputs.working-directory }}/${{ inputs.artifact-path }}
+          retention-days: ${{ inputs.artifact-retention-days }}
+          if-no-files-found: error

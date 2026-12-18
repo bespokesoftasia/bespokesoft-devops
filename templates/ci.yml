@@ -1,0 +1,31 @@
+# Template: copy to <app-repo>/.github/workflows/ci.yml.
+# CI only: install (frozen lockfile) → lint (report-only) → build → test → upload dist.
+# Never deploys, never touches servers, never runs migrations.
+# Logic lives in the shared reusable workflow (pinned to @v1, never @main).
+name: CI
+
+on:
+  pull_request:
+    branches: [main, staging]
+  push:
+    branches: [main, staging]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ci:
+    uses: bespokesoftasia/bespokesoft-devops/.github/workflows/node-ci.yml@v1
+    with:
+      node-version: "20.19"
+      package-manager: yarn
+      run-lint: true
+      lint-blocking: false
+      lint-command: npx eslint .
+      run-test: false
+      artifact-path: dist
+      artifact-retention-days: 7

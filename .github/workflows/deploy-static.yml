@@ -1,0 +1,187 @@
+# Reusable deploy for static SPAs (Vite) served by nginx from "<DEPLOY_PATH>/current".
+# Layout on server:
+#   <DEPLOY_PATH>/releases/<UTC timestamp>-<sha7>/   (one dir per release, contents of dist/)
+#   <DEPLOY_PATH>/current -> releases/<...>          (nginx root points here)
+# Trigger ONLY from a caller using workflow_dispatch. Never touches server .env files.
+#
+# Required (per GitHub Environment):
+#   secrets: DEPLOY_HOST, DEPLOY_USER, DEPLOY_SSH_KEY, DEPLOY_KNOWN_HOSTS, DEPLOY_PATH
+#   vars:    VITE_* (every Environment variable starting with VITE_ is exported at build time)
+#            HEALTHCHECK_URL (optional; public URL checked after switch)
+#   optional secret: DEPLOY_PORT (default 22)
+name: deploy-static
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: GitHub Environment (staging | production)
+        type: string
+        required: true
+      ref:
+        description: Commit SHA / branch / tag to deploy
+        type: string
+        required: true
+      node-version:
+        type: string
+        default: "20.19"
+      package-manager:
+        type: string
+        default: yarn
+      build-command:
+        type: string
+        default: ""
+      dist-dir:
+        type: string
+        default: dist
+      keep-releases:
+        type: number
+        default: 5
+    secrets:
+      DEPLOY_HOST:
+        required: true
+      DEPLOY_USER:
+        required: true
+      DEPLOY_SSH_KEY:
+        required: true
+      DEPLOY_KNOWN_HOSTS:
+        required: true
+      DEPLOY_PATH:
+        required: true
+      DEPLOY_PORT:
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-${{ github.repository }}-${{ inputs.environment }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: ${{ inputs.environment }}
+    outputs:
+      sha: ${{ steps.meta.outputs.sha }}
+    env:
+      PM: ${{ inputs.package-manager }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - id: meta
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ inputs.node-version }}
+          cache: ${{ inputs.package-manager }}
+      - name: Install (frozen lockfile)
+        run: |
+          if [ "$PM" = yarn ]; then yarn install --frozen-lockfile --non-interactive; else npm ci; fi
+      - name: Export VITE_* from Environment variables
+        env:
+          ALL_VARS: ${{ toJSON(vars) }}
+        run: |
+          echo "$ALL_VARS" | jq -r 'to_entries[] | select(.key|startswith("VITE_")) | .key' | while read -r k; do
+            v=$(echo "$ALL_VARS" | jq -r --arg k "$k" '.[$k]')
+            { echo "$k<<__EOF__"; echo "$v"; echo "__EOF__"; } >> "$GITHUB_ENV"
+            echo "exported $k"
+          done
+      - name: Build
+        env:
+          BUILD_CMD: ${{ inputs.build-command }}
+        run: if [ -n "$BUILD_CMD" ]; then bash -c "$BUILD_CMD"; else "$PM" run build; fi
+      - name: Package
+        env:
+          DIST: ${{ inputs.dist-dir }}
+        run: tar -C "$DIST" -czf "release-${{ steps.meta.outputs.sha }}.tgz" .
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ steps.meta.outputs.sha }}
+          path: release-${{ steps.meta.outputs.sha }}.tgz
+          retention-days: 30
+          if-no-files-found: error
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: ${{ inputs.environment }}
+    env:
+      SHA: ${{ needs.build.outputs.sha }}
+      KEEP: ${{ inputs.keep-releases }}
+      DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+      DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+      DEPLOY_PATH: ${{ secrets.DEPLOY_PATH }}
+      DEPLOY_PORT: ${{ secrets.DEPLOY_PORT || '22' }}
+      HEALTHCHECK_URL: ${{ vars.HEALTHCHECK_URL }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-${{ needs.build.outputs.sha }}
+      - name: Configure SSH (strict host key checking)
+        env:
+          KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          KNOWN: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$KEY" > ~/.ssh/deploy_key && chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "$KNOWN" > ~/.ssh/known_hosts && chmod 644 ~/.ssh/known_hosts
+          echo "SSH=ssh -i $HOME/.ssh/deploy_key -p $DEPLOY_PORT -o StrictHostKeyChecking=yes -o BatchMode=yes" >> "$GITHUB_ENV"
+      - name: Upload to new release directory
+        run: |
+          REL="$(date -u +%Y%m%d%H%M%S)-${SHA::7}"
+          echo "REL=$REL" >> "$GITHUB_ENV"
+          $SSH "$DEPLOY_USER@$DEPLOY_HOST" "mkdir -p '$DEPLOY_PATH/releases/$REL'"
+          $SSH "$DEPLOY_USER@$DEPLOY_HOST" "tar -xzf - -C '$DEPLOY_PATH/releases/$REL'" < "release-$SHA.tgz"
+          $SSH "$DEPLOY_USER@$DEPLOY_HOST" "test -f '$DEPLOY_PATH/releases/$REL/index.html'"
+      - name: Switch symlink (atomic)
+        run: |
+          $SSH "$DEPLOY_USER@$DEPLOY_HOST" bash -s -- "$DEPLOY_PATH" "$REL" <<'EOS'
+          set -euo pipefail
+          P="$1"; R="$2"; cd "$P"
+          [ -L current ] && readlink current > .previous_release || true
+          ln -sfn "releases/$R" current.tmp && mv -Tf current.tmp current
+          echo "current -> $(readlink current)"
+          EOS
+          echo "SWITCHED=1" >> "$GITHUB_ENV"
+      - name: Health check
+        if: ${{ env.HEALTHCHECK_URL != '' }}
+        run: |
+          for _ in 1 2 3 4 5; do
+            if curl -fsS -o /dev/null --max-time 10 "$HEALTHCHECK_URL"; then echo "healthy"; exit 0; fi
+            sleep 5
+          done
+          echo "::error::health check failed"; exit 1
+      - name: Auto-rollback on failure
+        if: ${{ failure() && env.SWITCHED == '1' }}
+        run: |
+          $SSH "$DEPLOY_USER@$DEPLOY_HOST" bash -s -- "$DEPLOY_PATH" <<'EOS'
+          set -euo pipefail
+          cd "$1"
+          if [ -s .previous_release ]; then
+            ln -sfn "$(cat .previous_release)" current.tmp && mv -Tf current.tmp current
+            echo "rolled back: current -> $(readlink current)"
+          else
+            echo "no previous release recorded; nothing to roll back"
+          fi
+          EOS
+      - name: Prune old releases (keep last N)
+        if: ${{ success() }}
+        run: |
+          $SSH "$DEPLOY_USER@$DEPLOY_HOST" bash -s -- "$DEPLOY_PATH" "$KEEP" <<'EOS'
+          set -euo pipefail
+          cd "$1/releases"; CUR=$(basename "$(readlink ../current)")
+          ls -1 | sort -r | tail -n +$(( $2 + 1 )) | while read -r d; do
+            PREV=$(basename "$(cat ../.previous_release 2>/dev/null || echo none)")
+            [ "$d" = "$CUR" ] || [ "$d" = "$PREV" ] || rm -rf -- "$d"
+          done
+          ls -1 | sort -r
+          EOS
+      - name: Summary
+        if: ${{ always() }}
+        run: |
+          echo "Deployed ${SHA::7} as release ${REL:-n/a} to ${{ inputs.environment }}: ${{ job.status }}" >> "$GITHUB_STEP_SUMMARY"
